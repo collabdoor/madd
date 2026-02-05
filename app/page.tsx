@@ -67,14 +67,17 @@ export default function Home() {
 
     // Get audio duration
     const audio = new Audio(url);
-    audio.addEventListener("loadedmetadata", () => {
+    const onMetadata = () => {
       setFileStatus({
         name: fileName,
         size: fileSize,
         format: fileName.split(".").pop() || "unknown",
         duration: audio.duration,
       });
-    });
+      audio.removeEventListener("loadedmetadata", onMetadata);
+      audio.src = "";
+    };
+    audio.addEventListener("loadedmetadata", onMetadata);
 
     // Update modules
     setModules((prev) =>

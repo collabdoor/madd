@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
+// @ts-expect-error lamejs has no type declarations
+import lamejs from "lamejs";
 
 type TabType = "upload" | "base64" | "record";
 
@@ -143,10 +145,45 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
       };
 
       mediaRecorder.onstop = async () => {
-        const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-        const audioUrl = URL.createObjectURL(blob);
+        const webmBlob = new Blob(chunksRef.current, { type: "audio/webm" });
+        chunksRef.current = [];
         
+        let audioContext: AudioContext | null = null;
         try {
+          onLog("Converting recording to MP3...", "info");
+
+          const arrayBuffer = await webmBlob.arrayBuffer();
+          audioContext = new AudioContext();
+          const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+
+          const numChannels = audioBuffer.numberOfChannels;
+          const sampleRate = audioBuffer.sampleRate;
+          const samples = audioBuffer.getChannelData(0);
+
+          const mp3Encoder = new lamejs.Mp3Encoder(numChannels, sampleRate, 128);
+          const sampleBlockSize = 1152;
+          const mp3Data: BlobPart[] = [];
+
+          const int16Samples = new Int16Array(samples.length);
+          for (let i = 0; i < samples.length; i++) {
+            const s = Math.max(-1, Math.min(1, samples[i]));
+            int16Samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+          }
+
+          for (let i = 0; i < int16Samples.length; i += sampleBlockSize) {
+            const chunk = int16Samples.subarray(i, i + sampleBlockSize);
+            const mp3buf = mp3Encoder.encodeBuffer(chunk);
+            if (mp3buf.length > 0) mp3Data.push(new Uint8Array(mp3buf));
+          }
+
+          const endBuf = mp3Encoder.flush();
+          if (endBuf.length > 0) mp3Data.push(new Uint8Array(endBuf));
+          await audioContext.close();
+          audioContext = null;
+
+          const mp3Blob = new Blob(mp3Data, { type: "audio/mp3" });
+          const audioUrl = URL.createObjectURL(mp3Blob);
+
           const base64 = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
             reader.onloadend = () => {
@@ -154,14 +191,17 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
               resolve(result.split(",")[1]);
             };
             reader.onerror = reject;
-            reader.readAsDataURL(blob);
+            reader.readAsDataURL(mp3Blob);
           });
 
-          onAudioReady(base64, audioUrl, "recorded-audio.webm", blob.size);
-          setUploadedFileName("recorded-audio.webm");
-          onLog("Recording saved successfully", "success");
+          onAudioReady(base64, audioUrl, "recorded-audio.mp3", mp3Blob.size);
+          setUploadedFileName("recorded-audio.mp3");
+          onLog("Recording converted to MP3 and saved successfully", "success");
         } catch (error) {
-          onLog(`Error saving recording: ${error}`, "error");
+          if (audioContext && audioContext.state !== "closed") {
+            await audioContext.close();
+          }
+          onLog(`Error converting recording: ${error}`, "error");
         }
 
         stream.getTracks().forEach((track) => track.stop());
