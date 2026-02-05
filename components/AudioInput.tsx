@@ -1,8 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-// @ts-expect-error lamejs has no type declarations
-import lamejs from "lamejs";
+import { Mp3Encoder } from "@breezystack/lamejs";
 
 type TabType = "upload" | "base64" | "record";
 
@@ -16,14 +15,15 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
   const [base64Input, setBase64Input] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isConverting, setIsConverting] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const pcmDataRef = useRef<Float32Array[]>([]);
 
   // Cleanup recording + timer on unmount
   useEffect(() => {
@@ -31,11 +31,11 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
       if (recordingTimerRef.current) {
         clearInterval(recordingTimerRef.current);
       }
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
-        mediaRecorderRef.current.stop();
-      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+      if (audioContextRef.current && audioContextRef.current.state !== "closed") {
+        audioContextRef.current.close();
       }
     };
   }, []);
@@ -131,86 +131,24 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
       onLog("Requesting microphone access...", "info");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
-      
-      onLog("Recording started", "success");
-      
-      const mediaRecorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = mediaRecorder;
-      chunksRef.current = [];
 
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          chunksRef.current.push(e.data);
-        }
+      const audioContext = new AudioContext();
+      audioContextRef.current = audioContext;
+      const source = audioContext.createMediaStreamSource(stream);
+      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      pcmDataRef.current = [];
+
+      processor.onaudioprocess = (e) => {
+        const inputData = e.inputBuffer.getChannelData(0);
+        pcmDataRef.current.push(new Float32Array(inputData));
       };
 
-      mediaRecorder.onstop = async () => {
-        const webmBlob = new Blob(chunksRef.current, { type: "audio/webm" });
-        chunksRef.current = [];
-        
-        let audioContext: AudioContext | null = null;
-        try {
-          onLog("Converting recording to MP3...", "info");
+      source.connect(processor);
+      processor.connect(audioContext.destination);
 
-          const arrayBuffer = await webmBlob.arrayBuffer();
-          audioContext = new AudioContext();
-          const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-
-          const numChannels = audioBuffer.numberOfChannels;
-          const sampleRate = audioBuffer.sampleRate;
-          const samples = audioBuffer.getChannelData(0);
-
-          const mp3Encoder = new lamejs.Mp3Encoder(numChannels, sampleRate, 128);
-          const sampleBlockSize = 1152;
-          const mp3Data: BlobPart[] = [];
-
-          const int16Samples = new Int16Array(samples.length);
-          for (let i = 0; i < samples.length; i++) {
-            const s = Math.max(-1, Math.min(1, samples[i]));
-            int16Samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-          }
-
-          for (let i = 0; i < int16Samples.length; i += sampleBlockSize) {
-            const chunk = int16Samples.subarray(i, i + sampleBlockSize);
-            const mp3buf = mp3Encoder.encodeBuffer(chunk);
-            if (mp3buf.length > 0) mp3Data.push(new Uint8Array(mp3buf));
-          }
-
-          const endBuf = mp3Encoder.flush();
-          if (endBuf.length > 0) mp3Data.push(new Uint8Array(endBuf));
-          await audioContext.close();
-          audioContext = null;
-
-          const mp3Blob = new Blob(mp3Data, { type: "audio/mp3" });
-          const audioUrl = URL.createObjectURL(mp3Blob);
-
-          const base64 = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              const result = reader.result as string;
-              resolve(result.split(",")[1]);
-            };
-            reader.onerror = reject;
-            reader.readAsDataURL(mp3Blob);
-          });
-
-          onAudioReady(base64, audioUrl, "recorded-audio.mp3", mp3Blob.size);
-          setUploadedFileName("recorded-audio.mp3");
-          onLog("Recording converted to MP3 and saved successfully", "success");
-        } catch (error) {
-          if (audioContext && audioContext.state !== "closed") {
-            await audioContext.close();
-          }
-          onLog(`Error converting recording: ${error}`, "error");
-        }
-
-        stream.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
-      };
-
-      mediaRecorder.start();
       setIsRecording(true);
       setRecordingTime(0);
+      onLog("Recording started", "success");
 
       recordingTimerRef.current = setInterval(() => {
         setRecordingTime((prev) => prev + 1);
@@ -220,16 +158,89 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
     }
   };
 
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
-      
-      if (recordingTimerRef.current) {
-        clearInterval(recordingTimerRef.current);
+  const stopRecording = async () => {
+    if (!isRecording) return;
+
+    setIsRecording(false);
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+    }
+    onLog("Recording stopped, converting to MP3...", "info");
+    setIsConverting(true);
+
+    try {
+      const audioContext = audioContextRef.current;
+      const sampleRate = audioContext?.sampleRate || 44100;
+
+      // Stop stream and close context
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
       }
-      
-      onLog("Recording stopped", "info");
+      if (audioContext && audioContext.state !== "closed") {
+        await audioContext.close();
+        audioContextRef.current = null;
+      }
+
+      // Merge all PCM chunks into one buffer
+      const pcmChunks = pcmDataRef.current;
+      pcmDataRef.current = [];
+      const totalLength = pcmChunks.reduce((acc, chunk) => acc + chunk.length, 0);
+
+      if (totalLength === 0) {
+        onLog("No audio data captured", "error");
+        setIsConverting(false);
+        return;
+      }
+
+      const pcmData = new Float32Array(totalLength);
+      let offset = 0;
+      for (const chunk of pcmChunks) {
+        pcmData.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      // Convert float32 PCM to int16
+      const int16Samples = new Int16Array(pcmData.length);
+      for (let i = 0; i < pcmData.length; i++) {
+        const s = Math.max(-1, Math.min(1, pcmData[i]));
+        int16Samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+
+      // Encode to MP3
+      const mp3Encoder = new Mp3Encoder(1, sampleRate, 128);
+      const sampleBlockSize = 1152;
+      const mp3Data: BlobPart[] = [];
+
+      for (let i = 0; i < int16Samples.length; i += sampleBlockSize) {
+        const chunk = int16Samples.subarray(i, i + sampleBlockSize);
+        const mp3buf = mp3Encoder.encodeBuffer(chunk);
+        if (mp3buf.length > 0) mp3Data.push(new Uint8Array(mp3buf));
+      }
+
+      const endBuf = mp3Encoder.flush();
+      if (endBuf.length > 0) mp3Data.push(new Uint8Array(endBuf));
+
+      const mp3Blob = new Blob(mp3Data, { type: "audio/mp3" });
+      const audioUrl = URL.createObjectURL(mp3Blob);
+
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const result = reader.result as string;
+          resolve(result.split(",")[1]);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(mp3Blob);
+      });
+
+      onAudioReady(base64, audioUrl, "recorded-audio.mp3", mp3Blob.size);
+      setUploadedFileName("recorded-audio.mp3");
+      onLog("Recording converted to MP3 and saved successfully", "success");
+    } catch (error) {
+      onLog(`Error converting recording: ${error}`, "error");
+    } finally {
+      setIsConverting(false);
     }
   };
 
@@ -342,7 +353,7 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
           )
         )}
 
-        {activeTab === "base64" && (
+          {activeTab === "base64" && (
           <div className="space-y-4">
             <textarea
               value={base64Input}
@@ -382,20 +393,27 @@ export default function AudioInput({ onAudioReady, onLog }: AudioInputProps) {
               )}
 
               <div className="font-mono text-xs sm:text-sm text-pixel-dark">
-                {isRecording ? "RECORDING_IN_PROGRESS" : "READY_TO_RECORD"}
+                {isConverting ? "CONVERTING_TO_MP3..." : isRecording ? "RECORDING_IN_PROGRESS" : "READY_TO_RECORD"}
               </div>
             </div>
 
-            <button
-              onClick={isRecording ? stopRecording : startRecording}
-              className={`w-full px-6 py-3 font-mono text-sm pixel-button ${
-                isRecording
-                  ? "bg-red-500 text-white border-red-700"
-                  : "bg-pixel-dark text-pixel-cream"
-              }`}
-            >
-              {isRecording ? "STOP_RECORDING" : "START_RECORDING"}
-            </button>
+            {isConverting ? (
+              <div className="w-full px-6 py-3 font-mono text-sm text-center bg-pixel-mid-green text-pixel-dark border-2 border-pixel-dark flex items-center justify-center gap-2">
+                <span className="inline-block w-4 h-4 border-2 border-pixel-dark border-t-transparent rounded-full animate-spin" />
+                CONVERTING_TO_MP3...
+              </div>
+            ) : (
+              <button
+                onClick={isRecording ? stopRecording : startRecording}
+                className={`w-full px-6 py-3 font-mono text-sm pixel-button ${
+                  isRecording
+                    ? "bg-red-500 text-white border-red-700"
+                    : "bg-pixel-dark text-pixel-cream"
+                }`}
+              >
+                {isRecording ? "STOP_RECORDING" : "START_RECORDING"}
+              </button>
+            )}
 
             <div className="font-mono text-xs text-pixel-mid-green text-center">
               Recording will be saved as WebM format
