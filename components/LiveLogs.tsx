@@ -11,8 +11,12 @@ export default function LiveLogs({ logs }: LiveLogsProps) {
     ? "[SYSTEM] Waiting for input..."
     : logs.map(log => `[${log.timestamp}] ${log.message}`).join(" \u2022 ");
 
-  // Duplicate the text 3x for seamless looping
   const segments = [tickerText, tickerText, tickerText];
+
+  const pixelsPerSecond = 50;
+  const charWidth = 7;
+  const totalWidth = tickerText.length * charWidth;
+  const duration = Math.max(10, totalWidth / pixelsPerSecond);
 
   return (
     <div
@@ -23,7 +27,7 @@ export default function LiveLogs({ logs }: LiveLogsProps) {
       aria-label="System activity log"
     >
       <div
-        style={{ display: "inline-block", whiteSpace: "nowrap", animation: "scroll-left 25s linear infinite" }}
+        style={{ display: "inline-block", whiteSpace: "nowrap", animation: `scroll-left ${duration}s linear infinite` }}
         className="font-mono text-xs sm:text-sm"
       >
         {segments.map((text, i) => (
