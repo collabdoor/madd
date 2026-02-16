@@ -4,6 +4,7 @@ live demo: https://collabdoor-madd.vercel.app/
 
 ![](/demo/image.png)
 
+### API - https://huggingface.co/spaces/nav9v/madd/tree/main
 
 ## Getting Started
 
